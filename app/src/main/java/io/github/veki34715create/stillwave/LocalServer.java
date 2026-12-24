@@ -12,27 +12,41 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 final class LocalServer {
     interface Assets {
         byte[] read(String path) throws IOException;
     }
 
+    private static final String TAG = "StillwaveServer";
+    private static final int MAX_WORKERS = 32;
+    private static final int REQUEST_TIMEOUT_MS = 30000;
+    private static final int MAX_LINE = 16384;
+    private static final int MAX_HEADERS = 128;
+    private static final int MAX_TARGET = 8192;
+    private static final int MAX_BODY = 65536;
+    private static final long MAX_DRAIN = 1024 * 1024;
+
     private final ServerSocket socket;
     private final Assets assets;
     private final Audio audio;
-    private final ExecutorService pool = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "http");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, MAX_WORKERS, 60L, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), r -> {
+                Thread t = new Thread(r, "http");
+                t.setDaemon(true);
+                return t;
+            });
     private volatile boolean running = true;
 
     LocalServer(Assets assets, Audio audio) throws IOException {
@@ -55,10 +69,18 @@ final class LocalServer {
         while (running) {
             try {
                 Socket s = socket.accept();
-                s.setTcpNoDelay(true);
-                pool.execute(() -> handle(s));
+                try {
+                    s.setTcpNoDelay(true);
+                    s.setSoTimeout(REQUEST_TIMEOUT_MS);
+                    pool.execute(() -> handle(s));
+                } catch (RejectedExecutionException e) {
+                    try (Socket rejected = s) {
+                        sendText(rejected.getOutputStream(), 503, "Server busy");
+                    } catch (IOException ignored) {}
+                }
             } catch (IOException e) {
                 if (!running) break;
+                logWarn("accept failed", e);
             }
         }
     }
@@ -72,58 +94,92 @@ final class LocalServer {
     }
 
     private void handle(Socket s) {
+        ResponseOut out = null;
         try (Socket sock = s) {
             InputStream in = new BufferedInputStream(sock.getInputStream());
-            OutputStream out = new BufferedOutputStream(sock.getOutputStream(), 16384);
-            String line = readLine(in);
+            out = new ResponseOut(new BufferedOutputStream(sock.getOutputStream(), 16384));
+            String line;
+            try {
+                line = readLine(in);
+            } catch (BadRequest e) {
+                sendText(out, 400, "Bad Request");
+                return;
+            }
             if (line == null || line.isEmpty()) return;
-            String[] parts = line.split(" ");
-            if (parts.length < 2) return;
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length < 2) {
+                sendText(out, 400, "Bad Request");
+                return;
+            }
             String method = parts[0].toUpperCase(Locale.ROOT);
             String target = parts[1];
+            if (target.length() > MAX_TARGET) {
+                sendText(out, 414, "URI Too Long");
+                return;
+            }
             Map<String, String> headers = new HashMap<>();
-            String hl;
-            while ((hl = readLine(in)) != null && !hl.isEmpty()) {
-                int c = hl.indexOf(':');
-                if (c > 0) headers.put(hl.substring(0, c).trim().toLowerCase(Locale.ROOT), hl.substring(c + 1).trim());
-            }
-            int clen = 0;
             try {
-                clen = Integer.parseInt(headers.getOrDefault("content-length", "0"));
-            } catch (NumberFormatException ignored) {}
-            byte[] body = new byte[0];
-            if (clen > 0 && clen <= 65536) {
-                body = new byte[clen];
-                int off = 0;
-                while (off < clen) {
-                    int n = in.read(body, off, clen - off);
-                    if (n < 0) break;
-                    off += n;
+                String hl;
+                int count = 0;
+                while ((hl = readLine(in)) != null && !hl.isEmpty()) {
+                    if (++count > MAX_HEADERS) throw new BadRequest();
+                    int c = hl.indexOf(':');
+                    if (c <= 0) continue;
+                    String key = hl.substring(0, c).trim().toLowerCase(Locale.ROOT);
+                    String val = hl.substring(c + 1).trim();
+                    if (key.isEmpty()) continue;
+                    String prev = headers.get(key);
+                    if (prev == null) {
+                        headers.put(key, val);
+                    } else if (!key.equals("range")) {
+                        headers.put(key, prev + ", " + val);
+                    }
                 }
-                if (off < clen) body = java.util.Arrays.copyOf(body, off);
-            } else if (clen > 65536) {
-                byte[] skip = new byte[16384];
-                int left = clen;
-                while (left > 0) {
-                    int n = in.read(skip, 0, Math.min(left, skip.length));
-                    if (n < 0) break;
-                    left -= n;
-                }
+            } catch (BadRequest e) {
+                sendText(out, 400, "Bad Request");
+                return;
             }
+            if (!method.equals("GET") && !method.equals("HEAD") && !method.equals("POST")) {
+                sendText(out, 405, "Method Not Allowed");
+                return;
+            }
+            if (isAbsoluteTarget(target)) target = originPath(target);
+            byte[] body = readBody(in, headers);
             int q = target.indexOf('?');
             String path = q >= 0 ? target.substring(0, q) : target;
             Map<String, String> query = parseQuery(q >= 0 ? target.substring(q + 1) : "");
             if (path.startsWith("/api/")) {
+                String route = path.substring(5);
+                while (route.length() > 1 && route.endsWith("/")) route = route.substring(0, route.length() - 1);
                 try {
-                    api(method, path.substring(5), query, headers, body, out);
+                    api(method, route, query, headers, body, out);
                 } catch (Throwable e) {
-                    String msg = e.getMessage() == null ? e.toString() : e.getMessage();
-                    sendJson(out, 502, new JSONObject().put("detail", msg));
+                    logError("api /" + route + " failed", e);
+                    if (!out.started) {
+                        try {
+                            String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                            sendJson(out, 502, new JSONObject().put("detail", msg));
+                        } catch (Throwable ignored) {}
+                    } else {
+                        flushQuietly(out);
+                    }
                 }
                 return;
             }
             staticFile(method, path, out);
-        } catch (Throwable ignored) {
+        } catch (SocketTimeoutException e) {
+            logDebug("request timed out", e);
+        } catch (Throwable e) {
+            logError("request failed", e);
+            if (out != null) {
+                if (!out.started) {
+                    try {
+                        sendJson(out, 502, new JSONObject().put("detail", "Bad Gateway"));
+                    } catch (Throwable ignored) {}
+                } else {
+                    flushQuietly(out);
+                }
+            }
         }
     }
 
@@ -150,7 +206,7 @@ final class LocalServer {
             int slash = rest.indexOf('/');
             if (slash > 0) {
                 String kind = rest.substring(0, slash);
-                String id = decode(rest.substring(slash + 1));
+                String id = decodePath(rest.substring(slash + 1));
                 if (kind.equals("artist")) {
                     sendJson(out, 200, YT.artistDetail(id));
                     return;
@@ -162,7 +218,7 @@ final class LocalServer {
             }
         }
         if (route.startsWith("radio/")) {
-            sendJson(out, 200, YT.radio(decode(route.substring(6))));
+            sendJson(out, 200, YT.radio(decodePath(route.substring(6))));
             return;
         }
         if (route.startsWith("lyrics/")) {
@@ -179,7 +235,7 @@ final class LocalServer {
             JSONObject res = null;
             if (slash > 0) {
                 String prov = rest.substring(0, slash);
-                res = Lyrics.lookup(prov, decode(rest.substring(slash + 1)), q.getOrDefault("title", ""), q.getOrDefault("name", ""),
+                res = Lyrics.lookup(prov, decodePath(rest.substring(slash + 1)), q.getOrDefault("title", ""), q.getOrDefault("name", ""),
                     (int) num(q.get("duration")), q.getOrDefault("album", ""));
             }
             sendJson(out, 200, res == null ? new JSONObject() : res);
@@ -199,20 +255,26 @@ final class LocalServer {
             return;
         }
         if (route.startsWith("audio/")) {
-            String id = decode(route.substring(6));
+            String id = decodePath(route.substring(6));
             if (!Audio.valid(id)) {
                 sendJson(out, 400, new JSONObject().put("detail", "Bad id"));
                 return;
             }
             try {
-                audio.serve(id, headers.get("range"), out, method.equals("HEAD"));
+                audio.serve(id, header(headers, "range"), out, method.equals("HEAD"));
             } catch (IOException e) {
-                out.flush();
+                if (started(out)) {
+                    logWarn("audio stream ended early id=" + id + " " + e.getMessage(), e);
+                    flushQuietly(out);
+                } else {
+                    logError("audio failed id=" + id, e);
+                    sendJson(out, 502, new JSONObject().put("detail", "Audio unavailable"));
+                }
             }
             return;
         }
         if (route.startsWith("warm/") || route.startsWith("next/")) {
-            String id = decode(route.substring(route.indexOf('/') + 1));
+            String id = decodePath(route.substring(route.indexOf('/') + 1));
             boolean accepted = Audio.valid(id) && audio.warm(id);
             sendJson(out, 200, new JSONObject().put("accepted", accepted));
             return;
@@ -246,8 +308,15 @@ final class LocalServer {
     }
 
     private void staticFile(String method, String path, OutputStream out) throws IOException {
-        String rel = path.equals("/") ? "index.html" : decode(path.substring(1));
-        if (rel.contains("..") || rel.startsWith("/")) {
+        String rel;
+        if (path.equals("/")) {
+            rel = "index.html";
+        } else if (path.startsWith("/")) {
+            rel = decodePath(path.substring(1));
+        } else {
+            rel = "";
+        }
+        if (!safeRelative(rel)) {
             sendText(out, 400, "Bad path");
             return;
         }
@@ -259,10 +328,17 @@ final class LocalServer {
         }
         String h = "HTTP/1.1 200 OK\r\nContent-Type: " + mime(rel) + "\r\nContent-Length: " + data.length
             + "\r\nCache-Control: " + (rel.startsWith("assets/") ? "public, max-age=86400" : "no-cache")
-            + "\r\nConnection: close\r\n\r\n";
+            + "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));
         if (!method.equals("HEAD")) out.write(data);
         out.flush();
+    }
+
+    private static boolean safeRelative(String rel) {
+        if (rel == null || rel.isEmpty()) return false;
+        if (rel.startsWith("/") || rel.contains("\\") || rel.indexOf('\0') >= 0) return false;
+        if (rel.contains("..")) return false;
+        return true;
     }
 
     static String mime(String rel) {
@@ -292,12 +368,76 @@ final class LocalServer {
     }
 
     private static void send(OutputStream out, int code, String type, byte[] body) throws IOException {
-        String reason = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 422 ? "Unprocessable Entity" : code == 502 ? "Bad Gateway" : "Error";
-        String h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.length
-            + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        String h = "HTTP/1.1 " + code + " " + reason(code) + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.length
+            + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));
         if (code != 204 && body.length > 0) out.write(body);
         out.flush();
+    }
+
+    private static String reason(int code) {
+        switch (code) {
+            case 200: return "OK";
+            case 204: return "No Content";
+            case 206: return "Partial Content";
+            case 400: return "Bad Request";
+            case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
+            case 414: return "URI Too Long";
+            case 422: return "Unprocessable Entity";
+            case 502: return "Bad Gateway";
+            case 503: return "Service Unavailable";
+            case 504: return "Gateway Timeout";
+            default: return "Error";
+        }
+    }
+
+    private static byte[] readBody(InputStream in, Map<String, String> headers) throws IOException {
+        String te = headers.get("transfer-encoding");
+        if (te != null && te.toLowerCase(Locale.ROOT).contains("chunked")) return new byte[0];
+        long clen = 0;
+        String cl = headers.get("content-length");
+        if (cl != null) {
+            try {
+                clen = Long.parseLong(cl.trim());
+            } catch (NumberFormatException e) {
+                clen = 0;
+            }
+        }
+        if (clen <= 0) return new byte[0];
+        if (clen <= MAX_BODY) {
+            byte[] body = new byte[(int) clen];
+            int off = 0;
+            while (off < body.length) {
+                int n = in.read(body, off, body.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            return off < body.length ? Arrays.copyOf(body, off) : body;
+        }
+        byte[] skip = new byte[16384];
+        long left = Math.min(clen, MAX_DRAIN);
+        while (left > 0) {
+            int n = in.read(skip, 0, (int) Math.min(left, skip.length));
+            if (n < 0) break;
+            left -= n;
+        }
+        return new byte[0];
+    }
+
+    private static boolean isAbsoluteTarget(String target) {
+        String low = target.toLowerCase(Locale.ROOT);
+        return low.startsWith("http://") || low.startsWith("https://");
+    }
+
+    private static String originPath(String target) {
+        int scheme = target.indexOf("://");
+        int slash = target.indexOf('/', scheme + 3);
+        return slash >= 0 ? target.substring(slash) : "/";
+    }
+
+    private static String header(Map<String, String> headers, String name) {
+        return headers.get(name.toLowerCase(Locale.ROOT));
     }
 
     private static Map<String, String> parseQuery(String s) {
@@ -321,6 +461,12 @@ final class LocalServer {
         }
     }
 
+    private static String decodePath(String s) {
+        if (s == null) return "";
+        if (s.indexOf('%') < 0 && s.indexOf('+') < 0) return s;
+        return decode(s.replace("+", "%2B"));
+    }
+
     private static double num(String s) {
         if (s == null) return 0;
         try {
@@ -335,12 +481,80 @@ final class LocalServer {
         int c;
         while ((c = in.read()) >= 0) {
             if (c == '\n') break;
-            if (bo.size() > 16384) return null;
+            if (c == '\r') continue;
+            if (bo.size() >= MAX_LINE) throw new BadRequest();
             bo.write(c);
         }
         if (c < 0 && bo.size() == 0) return null;
-        String s = bo.toString("UTF-8");
-        if (s.endsWith("\r")) s = s.substring(0, s.length() - 1);
-        return s;
+        return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static boolean started(OutputStream out) {
+        return out instanceof ResponseOut && ((ResponseOut) out).started;
+    }
+
+    private static void flushQuietly(OutputStream out) {
+        try {
+            out.flush();
+        } catch (IOException ignored) {}
+    }
+
+    private static void logError(String msg, Throwable t) {
+        try {
+            android.util.Log.e(TAG, msg, t);
+        } catch (Throwable ignored) {
+            System.err.println(TAG + " E " + msg + (t == null ? "" : ": " + t));
+        }
+    }
+
+    private static void logWarn(String msg, Throwable t) {
+        try {
+            android.util.Log.w(TAG, msg, t);
+        } catch (Throwable ignored) {
+            System.err.println(TAG + " W " + msg + (t == null ? "" : ": " + t));
+        }
+    }
+
+    private static void logDebug(String msg, Throwable t) {
+        try {
+            android.util.Log.d(TAG, msg, t);
+        } catch (Throwable ignored) {}
+    }
+
+    private static final class BadRequest extends IOException {
+        BadRequest() {
+            super("Bad Request");
+        }
+    }
+
+    private static final class ResponseOut extends OutputStream {
+        private final OutputStream out;
+        volatile boolean started;
+
+        ResponseOut(OutputStream out) {
+            this.out = out;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            started = true;
+            out.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (len > 0) started = true;
+            out.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            out.close();
+        }
     }
 }

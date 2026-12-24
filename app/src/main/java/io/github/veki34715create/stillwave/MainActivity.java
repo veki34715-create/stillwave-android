@@ -66,6 +66,11 @@ public class MainActivity extends Activity {
                     showError("Could not reach the music engine (" + error.getErrorCode() + " " + error.getDescription() + ").");
                 }
             }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse errorResponse) {
+                Log.e(TAG, "http error " + errorResponse.getStatusCode() + " " + request.getUrl());
+            }
         });
         web.setWebChromeClient(new WebChromeClient() {
             @Override
