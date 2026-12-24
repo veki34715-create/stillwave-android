@@ -5,10 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Stillwave</title>
     <link rel="icon" href="/wave.svg" />
-    <script type="module" crossorigin src="/assets/index-CHHzfaV9.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-D0wMR3Z3.css">
   </head>
-  <body style="margin: 0">
+  <body style="margin: 0; background: #141416">
     <div id="root"></div>
+    <script>
+      window.addEventListener("error", function (e) {
+        var root = document.getElementById("root");
+        if (root && !root.childNodes.length) {
+          root.innerHTML = "<div style='padding:24px;color:#fafafa;font-family:sans-serif'><h2>Stillwave hit an error</h2><p>" +
+            String((e.error && e.error.message) || e.message || "Unknown error").replace(/</g, "&lt;") + "</p></div>";
+        }
+      });
+    </script>
+    <script src="/polyfills.js"></script>
+    <script src="/assets/index-BC2lFnXY.js"></script>
   </body>
 </html>
