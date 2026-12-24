@@ -9,6 +9,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -24,8 +25,8 @@ final class YtDlpResolver implements Audio.Resolver {
     private static final String VR_UA = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     private static final String IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
     private static final String[][] FAST_CLIENTS = {
-        {"ANDROID_VR", "1.62.27", VR_UA},
         {"IOS", "20.10.4", IOS_UA},
+        {"ANDROID_VR", "1.62.27", VR_UA},
     };
 
     private static final class CacheEntry {
@@ -69,11 +70,15 @@ final class YtDlpResolver implements Audio.Resolver {
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
                 Audio.Resolved resolved = tryResolve(videoId, attempt == 0);
-                if (resolved != null) {
-                    cache(videoId, resolved);
-                    return resolved;
+                if (resolved != null && resolved.url != null && !resolved.url.isEmpty()) {
+                    if (verify(resolved.url, resolved.headers)) {
+                        cache(videoId, resolved);
+                        return resolved;
+                    }
+                    lastError = "stream rejected";
+                } else {
+                    lastError = "no stream URL";
                 }
-                lastError = "no stream URL";
             } catch (Exception e) {
                 lastError = e.getMessage() == null ? e.toString() : e.getMessage();
             }
@@ -140,13 +145,49 @@ final class YtDlpResolver implements Audio.Resolver {
         }
         JSONObject chosen = bestM4a != null ? bestM4a : bestOther;
         if (chosen == null) throw new IOException(clientName + " no direct audio");
+        String url = chosen.optString("url");
+        if (url.indexOf("&n=") >= 0 || url.indexOf("?n=") >= 0) throw new IOException(clientName + " throttled url");
         Audio.Resolved r = new Audio.Resolved();
-        r.url = chosen.optString("url");
+        r.url = url;
         r.ext = bestM4a != null ? "m4a" : "webm";
         r.size = chosen.optLong("contentLength", 0);
         r.headers = new HashMap<>();
         r.headers.put("User-Agent", ua);
+        if (!verify(r.url, r.headers)) throw new IOException(clientName + " stream rejected");
         return r;
+    }
+
+    static boolean verify(String url, Map<String, String> headers) {
+        if (url == null || url.isEmpty()) return false;
+        HttpURLConnection c = null;
+        try {
+            Map<String, String> h = new HashMap<>();
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    String k = e.getKey();
+                    if (k == null || e.getValue() == null) continue;
+                    if (k.equalsIgnoreCase("Range") || k.equalsIgnoreCase("Accept-Encoding")
+                        || k.equalsIgnoreCase("Connection")) continue;
+                    h.put(k, e.getValue());
+                }
+            }
+            h.put("Range", "bytes=0-1");
+            c = Net.open("GET", url, h, 8000);
+            int code = c.getResponseCode();
+            return code == 200 || code == 206;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    @Override
+    public void invalidate(String videoId) {
+        if (videoId == null) return;
+        synchronized (CACHE) {
+            CACHE.remove(videoId);
+        }
     }
 
     private static Audio.Resolved cached(String id) {

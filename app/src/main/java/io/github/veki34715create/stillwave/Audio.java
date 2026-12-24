@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -23,6 +24,13 @@ import java.util.regex.Pattern;
 final class Audio {
     interface Resolver {
         Resolved resolve(String videoId) throws Exception;
+        default void invalidate(String videoId) {}
+    }
+
+    private static final class Forbidden extends IOException {
+        Forbidden(int code) {
+            super("HTTP " + code);
+        }
     }
 
     static final class Resolved {
@@ -120,10 +128,14 @@ final class Audio {
         }
     }
 
-    private void download(Download d) throws Exception {
+    private Resolved resolveFresh(Download d) throws Exception {
         Resolved r = resolver.resolve(d.id);
         if (r == null || r.url == null || r.url.isEmpty()) throw new IOException("No audio");
         d.ext = r.ext;
+        return r;
+    }
+
+    private static Map<String, String> headersOf(Resolved r) {
         Map<String, String> base = new HashMap<>();
         if (r.headers != null) {
             for (Map.Entry<String, String> e : r.headers.entrySet()) {
@@ -134,13 +146,38 @@ final class Audio {
                 base.put(k, e.getValue());
             }
         }
+        return base;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            return new URL(url).getHost();
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    private void download(Download d) throws Exception {
+        Resolved r = resolveFresh(d);
+        Map<String, String> base = headersOf(r);
+        int refreshed = 0;
         int stuck = 0;
         for (int round = 0; round < MAX_ROUNDS; round++) {
             long before;
             synchronized (this) {
                 before = d.received;
             }
-            boolean complete = fetch(d, r.url, base, before);
+            boolean complete;
+            try {
+                complete = fetch(d, r.url, base, before);
+            } catch (Forbidden e) {
+                if (++refreshed > 2) throw e;
+                log("download " + d.id + " " + message(e) + " from " + hostOf(r.url) + " (refreshing link)");
+                resolver.invalidate(d.id);
+                r = resolveFresh(d);
+                base = headersOf(r);
+                continue;
+            }
             if (complete) return;
             long after;
             synchronized (this) {
@@ -176,6 +213,7 @@ final class Audio {
                 }
                 throw new IOException("HTTP 416");
             }
+            if (code == 401 || code == 403 || code == 410) throw new Forbidden(code);
             if (code >= 400) throw new IOException("HTTP " + code);
             long startPos;
             long total = -1;
