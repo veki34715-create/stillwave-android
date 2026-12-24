@@ -23,10 +23,13 @@ final class YtDlpResolver implements Audio.Resolver {
     private static final String FORMAT_FALLBACK = "ba[ext=m4a][protocol^=http]/ba[protocol^=http][acodec^=mp4a]/ba[protocol^=http]/ba[ext=m4a]/ba/b";
     private static final String PLAYER_URL = "https://music.youtube.com/youtubei/v1/player";
     private static final String VR_UA = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-    private static final String IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    private static final String PRODUCER_UA = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    private static final String VISIONOS_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+    // clientName, clientVersion, userAgent, osName, osVersion, deviceMake, deviceModel
     private static final String[][] FAST_CLIENTS = {
-        {"IOS", "20.10.4", IOS_UA},
-        {"ANDROID_VR", "1.62.27", VR_UA},
+        {"IOS_PRODUCER", "0.147.945", PRODUCER_UA, "iPhone", "18.3.2.22D82", "Apple", "iPhone16,2"},
+        {"VISIONOS", "1.02", VISIONOS_UA, "visionOS", "26.5.23O471", "Apple", "RealityDevice17,1"},
+        {"ANDROID_VR", "1.62.27", VR_UA, "Android", "12", "Oculus", "Quest 3"},
     };
 
     private static final class CacheEntry {
@@ -53,7 +56,7 @@ final class YtDlpResolver implements Audio.Resolver {
         String fastError = null;
         for (String[] client : FAST_CLIENTS) {
             try {
-                Audio.Resolved r = tryFast(videoId, client[0], client[1], client[2]);
+                Audio.Resolved r = tryFast(videoId, client);
                 if (r != null) {
                     cache(videoId, r);
                     return r;
@@ -71,7 +74,7 @@ final class YtDlpResolver implements Audio.Resolver {
             try {
                 Audio.Resolved resolved = tryResolve(videoId, attempt == 0);
                 if (resolved != null && resolved.url != null && !resolved.url.isEmpty()) {
-                    if (verify(resolved.url, resolved.headers)) {
+                    if (verify(resolved.url, resolved.headers, resolved.size)) {
                         cache(videoId, resolved);
                         return resolved;
                     }
@@ -87,25 +90,20 @@ final class YtDlpResolver implements Audio.Resolver {
         throw new IOException("yt-dlp failed: " + lastError + (fastError == null ? "" : "; fast: " + fastError));
     }
 
-    private Audio.Resolved tryFast(String videoId, String clientName, String clientVersion, String ua) throws Exception {
+    private Audio.Resolved tryFast(String videoId, String[] spec) throws Exception {
+        String clientName = spec[0];
+        String ua = spec[2];
         JSONObject client = new JSONObject();
         client.put("clientName", clientName);
-        client.put("clientVersion", clientVersion);
+        client.put("clientVersion", spec[1]);
         client.put("hl", "en");
         client.put("gl", "US");
         client.put("userAgent", ua);
-        if ("ANDROID_VR".equals(clientName)) {
-            client.put("androidSdkVersion", 32);
-            client.put("osName", "Android");
-            client.put("osVersion", "12");
-            client.put("deviceMake", "Oculus");
-            client.put("deviceModel", "Quest 3");
-        } else {
-            client.put("osName", "iPhone");
-            client.put("osVersion", "18.3.2.22D82");
-            client.put("deviceMake", "Apple");
-            client.put("deviceModel", "iPhone16,2");
-        }
+        client.put("osName", spec[3]);
+        client.put("osVersion", spec[4]);
+        client.put("deviceMake", spec[5]);
+        client.put("deviceModel", spec[6]);
+        if ("ANDROID_VR".equals(clientName)) client.put("androidSdkVersion", 32);
         JSONObject ctx = new JSONObject();
         ctx.put("client", client);
         JSONObject body = new JSONObject();
@@ -153,12 +151,23 @@ final class YtDlpResolver implements Audio.Resolver {
         r.size = chosen.optLong("contentLength", 0);
         r.headers = new HashMap<>();
         r.headers.put("User-Agent", ua);
-        if (!verify(r.url, r.headers)) throw new IOException(clientName + " stream rejected");
+        if (!verify(r.url, r.headers, r.size)) throw new IOException(clientName + " stream rejected");
         return r;
     }
 
-    static boolean verify(String url, Map<String, String> headers) {
-        if (url == null || url.isEmpty()) return false;
+    static boolean verify(String url, Map<String, String> headers, long size) {
+        int head = rangeCode(url, headers, "bytes=0-1");
+        if (head != 200 && head != 206) return false;
+        if (size > 2_000_000) {
+            long off = size / 2;
+            int mid = rangeCode(url, headers, "bytes=" + off + "-" + (off + 1));
+            if (mid != 200 && mid != 206 && mid != 416) return false;
+        }
+        return true;
+    }
+
+    private static int rangeCode(String url, Map<String, String> headers, String range) {
+        if (url == null || url.isEmpty()) return -1;
         HttpURLConnection c = null;
         try {
             Map<String, String> h = new HashMap<>();
@@ -171,12 +180,11 @@ final class YtDlpResolver implements Audio.Resolver {
                     h.put(k, e.getValue());
                 }
             }
-            h.put("Range", "bytes=0-1");
+            h.put("Range", range);
             c = Net.open("GET", url, h, 8000);
-            int code = c.getResponseCode();
-            return code == 200 || code == 206;
+            return c.getResponseCode();
         } catch (IOException e) {
-            return false;
+            return -1;
         } finally {
             if (c != null) c.disconnect();
         }

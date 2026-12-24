@@ -59,7 +59,8 @@ final class Audio {
     private static final long STALL_MS = 60000;
     private static final long READ_TIMEOUT_MS = 30000;
     private static final long START_BYTES = 12288;
-    private static final int MAX_ROUNDS = 64;
+    private static final int MAX_ROUNDS = 128;
+    private static final long RANGE_CHUNK = 1024L * 1024;
     private static final long CACHE_LIMIT = 1536L * 1024 * 1024;
 
     private final File dir;
@@ -202,7 +203,7 @@ final class Audio {
         HttpURLConnection c = null;
         try {
             Map<String, String> headers = new HashMap<>(base);
-            headers.put("Range", "bytes=" + existing + "-");
+            headers.put("Range", "bytes=" + existing + "-" + (existing + RANGE_CHUNK - 1));
             c = Net.open("GET", url, headers, (int) READ_TIMEOUT_MS);
             int code = c.getResponseCode();
             if (code == 416 && existing > 0) {
