@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Stillwave</string>
+    <string name="channel_name">Playback</string>
+    <string name="channel_desc">Keeps Stillwave playing in the background</string>
+    <string name="notification_title">Stillwave</string>
+    <string name="notification_text">Music player is running</string>
+</resources>
