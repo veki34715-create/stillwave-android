@@ -126,7 +126,7 @@ final class Audio {
 
     synchronized Download ensure(String id) {
         Download d = tasks.get(id);
-        if (d != null && !d.failed) return d;
+        if (d != null && !d.failed && (!d.done || (d.file != null && d.file.exists() && d.file.length() > 0))) return d;
         File done = file(id);
         if (d == null && done.exists() && done.length() > 0) {
             d = new Download(id);
@@ -148,8 +148,8 @@ final class Audio {
         return d;
     }
 
-    void warm(String id) {
-        ensure(id);
+    boolean warm(String id) {
+        return !ensure(id).failed;
     }
 
     void serve(String id, String rangeHeader, OutputStream out, boolean head) throws IOException {

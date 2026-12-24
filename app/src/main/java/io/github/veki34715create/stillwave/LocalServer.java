@@ -91,7 +91,17 @@ final class LocalServer {
             try {
                 clen = Integer.parseInt(headers.getOrDefault("content-length", "0"));
             } catch (NumberFormatException ignored) {}
-            if (clen > 0) {
+            byte[] body = new byte[0];
+            if (clen > 0 && clen <= 65536) {
+                body = new byte[clen];
+                int off = 0;
+                while (off < clen) {
+                    int n = in.read(body, off, clen - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+                if (off < clen) body = java.util.Arrays.copyOf(body, off);
+            } else if (clen > 65536) {
                 byte[] skip = new byte[16384];
                 int left = clen;
                 while (left > 0) {
@@ -105,7 +115,7 @@ final class LocalServer {
             Map<String, String> query = parseQuery(q >= 0 ? target.substring(q + 1) : "");
             if (path.startsWith("/api/")) {
                 try {
-                    api(method, path.substring(5), query, headers, out);
+                    api(method, path.substring(5), query, headers, body, out);
                 } catch (Throwable e) {
                     String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                     sendJson(out, 502, new JSONObject().put("detail", msg));
@@ -117,7 +127,7 @@ final class LocalServer {
         }
     }
 
-    private void api(String method, String route, Map<String, String> q, Map<String, String> headers, OutputStream out) throws Exception {
+    private void api(String method, String route, Map<String, String> q, Map<String, String> headers, byte[] body, OutputStream out) throws Exception {
         if (route.equals("version")) {
             sendJson(out, 200, new JSONObject().put("version", "1.4.0"));
             return;
@@ -203,8 +213,29 @@ final class LocalServer {
         }
         if (route.startsWith("warm/") || route.startsWith("next/")) {
             String id = decode(route.substring(route.indexOf('/') + 1));
-            if (Audio.valid(id)) audio.warm(id);
-            sendText(out, 204, "");
+            boolean accepted = Audio.valid(id) && audio.warm(id);
+            sendJson(out, 200, new JSONObject().put("accepted", accepted));
+            return;
+        }
+        if (route.equals("import") && method.equals("POST")) {
+            try {
+                JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                JSONObject res = Imports.importUrl(req.optString("url", ""));
+                sendJson(out, 200, res);
+            } catch (Exception e) {
+                sendJson(out, 422, new JSONObject().put("detail", Imports.IMPORT_ERROR));
+            }
+            return;
+        }
+        if (route.equals("match") && method.equals("POST")) {
+            JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            String title = req.optString("title", "").trim();
+            String artist = req.optString("artist", "").trim();
+            if (title.isEmpty()) {
+                sendJson(out, 422, new JSONObject().put("detail", "Title is required"));
+                return;
+            }
+            sendJson(out, 200, Imports.match(title, artist, req.optDouble("seconds", 0)));
             return;
         }
         if (route.equals("presence")) {
@@ -261,7 +292,7 @@ final class LocalServer {
     }
 
     private static void send(OutputStream out, int code, String type, byte[] body) throws IOException {
-        String reason = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 502 ? "Bad Gateway" : "Error";
+        String reason = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 422 ? "Unprocessable Entity" : code == 502 ? "Bad Gateway" : "Error";
         String h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.length
             + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));

@@ -162,4 +162,74 @@
       window.crypto.randomUUID = uuid;
     }
   }
+  if (typeof Promise.prototype.finally !== "function") {
+    Promise.prototype.finally = function (onFinally) {
+      var run = typeof onFinally === "function" ? onFinally : function () {};
+      return this.then(
+        function (v) {
+          return Promise.resolve(run()).then(function () {
+            return v;
+          });
+        },
+        function (e) {
+          return Promise.resolve(run()).then(function () {
+            throw e;
+          });
+        }
+      );
+    };
+  }
+  if (typeof window.AbortController !== "function") {
+    var AbortSignal = function () {
+      this.aborted = false;
+      this._listeners = [];
+    };
+    AbortSignal.prototype.addEventListener = function (type, fn) {
+      if (type === "abort" && typeof fn === "function") this._listeners.push(fn);
+    };
+    AbortSignal.prototype.removeEventListener = function (type, fn) {
+      var i = this._listeners.indexOf(fn);
+      if (i >= 0) this._listeners.splice(i, 1);
+    };
+    var AbortController = function () {
+      this.signal = new AbortSignal();
+    };
+    AbortController.prototype.abort = function () {
+      var s = this.signal;
+      if (s.aborted) return;
+      s.aborted = true;
+      var event = { type: "abort", target: s };
+      if (typeof s.onabort === "function") s.onabort(event);
+      s._listeners.slice().forEach(function (fn) {
+        fn(event);
+      });
+    };
+    window.AbortController = AbortController;
+    window.AbortSignal = AbortSignal;
+  }
+  if (typeof window.Blob === "function" && typeof window.Blob.prototype.text !== "function") {
+    window.Blob.prototype.text = function () {
+      var blob = this;
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function () {
+          resolve(String(reader.result));
+        };
+        reader.onerror = function () {
+          reject(reader.error || new Error("Read failed"));
+        };
+        reader.readAsText(blob);
+      });
+    };
+  }
+  if (typeof String.prototype.trimStart !== "function") {
+    String.prototype.trimStart = function () {
+      return this.replace(/^\s+/, "");
+    };
+  }
+  if (typeof String.prototype.trimEnd !== "function") {
+    String.prototype.trimEnd = function () {
+      return this.replace(/\s+$/, "");
+    };
+  }
 })();
