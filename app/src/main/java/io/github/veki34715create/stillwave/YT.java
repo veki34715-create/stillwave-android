@@ -28,6 +28,8 @@ final class YT {
     private static final String P_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
     private static final String P_ALBUMS = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
     static final ExecutorService POOL = Executors.newFixedThreadPool(32);
+    private static final ExecutorService SEARCH_POOL = Executors.newCachedThreadPool();
+    private static final ExecutorService HOME_POOL = Executors.newFixedThreadPool(16);
     private static final Pattern SIZE = Pattern.compile("=w\\d+-h\\d+");
     private static final Pattern DURATION = Pattern.compile("^\\d+:\\d+$");
     private static final Pattern YEAR = Pattern.compile("^\\d{4}$");
@@ -434,9 +436,9 @@ final class YT {
     static JSONObject search(String q) throws IOException {
         try {
             return (JSONObject) memo("search:" + q, 6 * 3600_000L, () -> {
-                Future<JSONArray> songs = POOL.submit((Callable<JSONArray>) () -> searchSongsCached(q));
-                Future<JSONArray> artists = POOL.submit((Callable<JSONArray>) () -> searchArtistsCached(q));
-                Future<JSONArray> albums = POOL.submit((Callable<JSONArray>) () -> searchAlbumsCached(q));
+                Future<JSONArray> songs = SEARCH_POOL.submit((Callable<JSONArray>) () -> searchSongsCached(q));
+                Future<JSONArray> artists = SEARCH_POOL.submit((Callable<JSONArray>) () -> searchArtistsCached(q));
+                Future<JSONArray> albums = SEARCH_POOL.submit((Callable<JSONArray>) () -> searchAlbumsCached(q));
                 JSONArray s = songs.get(), ar = artists.get(), al = albums.get();
                 return new JSONObject().put("songs", s).put("artists", ar).put("albums", al);
             });
@@ -723,7 +725,7 @@ final class YT {
         for (int i = 0; i < total; i++) {
             final int idx = i;
             try {
-                POOL.execute(() -> {
+                HOME_POOL.execute(() -> {
                     Net.fast(5000, 6000);
                     try {
                         Object v = idx < NAMES.length
