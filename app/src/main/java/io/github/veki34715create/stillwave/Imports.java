@@ -342,21 +342,71 @@ final class Imports {
         return seconds;
     }
 
+    private static final class Ranked {
+        final boolean exact;
+        final JSONArray options;
+        final double score;
+
+        Ranked(boolean exact, JSONArray options, double score) {
+            this.exact = exact;
+            this.options = options;
+            this.score = score;
+        }
+    }
+
     static JSONObject match(String title, String artist, double seconds) throws Exception {
+        return match(title, artist, seconds, false);
+    }
+
+    static JSONObject match(String title, String artist, double seconds, boolean similar) throws Exception {
         String t = title == null ? "" : title.trim();
         String a = artist == null ? "" : artist.trim();
-        String query = (t + " " + a).trim();
-        if (query.length() > 150) query = query.substring(0, 150);
-        JSONArray tracks = YT.searchSongs(query);
-        if ((tracks == null || tracks.length() == 0) && !a.isEmpty()) {
-            tracks = YT.searchSongs(a.length() > 150 ? a.substring(0, 150) : a);
+        String artistName = firstArtistPart(a);
+        List<String> queries = new ArrayList<>();
+        if (similar && !artistName.isEmpty()) {
+            addQuery(queries, artistName);
+        } else {
+            addQuery(queries, (t + " " + a).trim());
+            String clean = cleanTitle(t);
+            if (!clean.isEmpty() && !norm(clean).equals(norm(t))) addQuery(queries, (clean + " " + a).trim());
+            if (!a.isEmpty()) addQuery(queries, clean.isEmpty() ? t : clean);
+            if (!artistName.isEmpty()) addQuery(queries, artistName);
         }
-        if (tracks == null) tracks = new JSONArray();
+        JSONArray pool = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        IOException failure = null;
+        Ranked ranked = new Ranked(false, new JSONArray(), 0);
+        for (int qi = 0; qi < queries.size(); qi++) {
+            boolean lastResort = qi == queries.size() - 1 && !artistName.isEmpty();
+            if (lastResort && pool.length() > 0) break;
+            String query = queries.get(qi);
+            if (query.length() > 150) query = query.substring(0, 150);
+            try {
+                JSONArray found = YT.searchSongsCached(query);
+                for (int i = 0; i < found.length(); i++) {
+                    JSONObject x = found.optJSONObject(i);
+                    if (x == null) continue;
+                    String id = x.optString("id", "");
+                    String key = !id.isEmpty() ? id : norm(x.optString("name", "")) + "|" + norm(firstArtist(x));
+                    if (seen.add(key)) pool.put(x);
+                }
+            } catch (IOException e) {
+                failure = e;
+            }
+            if (pool.length() > 0) {
+                ranked = rank(t, a, seconds, pool);
+                if (ranked.exact) break;
+                if (qi < queries.size() - 1 && ranked.score >= 0.8) break;
+            }
+        }
+        if (pool.length() == 0 && failure != null) throw failure;
+        return new JSONObject().put("exact", ranked.exact).put("options", ranked.options);
+    }
 
+    private static Ranked rank(String t, String a, double seconds, JSONArray tracks) throws JSONException {
         String nTitle = norm(t);
-        String[] artistParts = a.split(", | & | feat\\.? ");
-        String nArtist = norm(artistParts.length > 0 ? artistParts[0] : "");
-
+        String nClean = norm(cleanTitle(t));
+        String nArtist = norm(firstArtistPart(a));
         int n = tracks.length();
         List<Integer> order = new ArrayList<>();
         double[] score = new double[n];
@@ -364,17 +414,16 @@ final class Imports {
         for (int i = 0; i < n; i++) {
             JSONObject x = tracks.optJSONObject(i);
             if (x == null) continue;
-            String nName = norm(x.optString("name", ""));
+            String rawName = x.optString("name", "");
+            String nName = norm(rawName);
+            String nCleanName = norm(cleanTitle(rawName));
             double dur = parseSeconds(x.optString("duration", ""));
             double delta = (seconds > 0 && dur > 0) ? Math.abs(seconds - dur) : 0;
-            boolean hasArtist = false;
-            JSONArray artists = x.optJSONArray("artists");
-            if (artists != null) for (int j = 0; j < artists.length(); j++) {
-                JSONObject aj = artists.optJSONObject(j);
-                if (aj != null && norm(aj.optString("name", "")).equals(nArtist)) hasArtist = true;
-            }
+            boolean hasArtist = artistMatches(nArtist, x.optJSONArray("artists"), nName);
             exact[i] = !nArtist.isEmpty() && !nTitle.isEmpty() && nTitle.equals(nName) && hasArtist && delta <= 6;
-            score[i] = similarity(nTitle, nName) + (hasArtist ? 0.55 : 0) - Math.min(delta / 200.0, 0.3);
+            double sim = similarity(nTitle, nName);
+            if (!nClean.isEmpty() && !nCleanName.isEmpty()) sim = Math.max(sim, similarity(nClean, nCleanName));
+            score[i] = sim + (hasArtist ? 0.55 : 0) - Math.min(delta / 200.0, 0.3);
             order.add(i);
         }
         order.sort(new Comparator<Integer>() {
@@ -388,7 +437,7 @@ final class Imports {
         JSONArray options = new JSONArray();
         Set<String> seen = new HashSet<>();
         for (int idx : order) {
-            if (options.length() >= 4) break;
+            if (options.length() >= 6) break;
             JSONObject x = tracks.optJSONObject(idx);
             if (x == null) continue;
             StringBuilder key = new StringBuilder(norm(x.optString("name", "")));
@@ -400,7 +449,44 @@ final class Imports {
             if (seen.add(key.toString())) options.put(x);
         }
         boolean top = !order.isEmpty() && exact[order.get(0)];
-        return new JSONObject().put("exact", top).put("options", options);
+        double best = order.isEmpty() ? 0 : score[order.get(0)];
+        return new Ranked(top, options, best);
+    }
+
+    private static void addQuery(List<String> out, String q) {
+        if (q == null) return;
+        String clean = q.replaceAll("\\s+", " ").trim();
+        if (clean.isEmpty()) return;
+        String key = norm(clean);
+        for (String existing : out) if (norm(existing).equals(key)) return;
+        out.add(clean);
+    }
+
+    private static String firstArtistPart(String artist) {
+        String a = artist == null ? "" : artist.trim();
+        if (a.isEmpty()) return "";
+        String[] parts = a.split(", | & | feat\\.? | ft\\.? | x ", 2);
+        return parts.length > 0 ? parts[0].trim() : a;
+    }
+
+    private static boolean artistMatches(String nArtist, JSONArray artists, String nName) {
+        if (nArtist.isEmpty()) return false;
+        if (artists != null) for (int j = 0; j < artists.length(); j++) {
+            JSONObject aj = artists.optJSONObject(j);
+            if (aj == null) continue;
+            String n = norm(aj.optString("name", ""));
+            if (n.isEmpty()) continue;
+            if (n.equals(nArtist) || n.contains(nArtist) || (n.length() >= 3 && nArtist.contains(n))) return true;
+        }
+        return nName.startsWith(nArtist + " ") || nName.contains(" " + nArtist + " ");
+    }
+
+    private static String cleanTitle(String s) {
+        if (s == null) return "";
+        String out = s.replaceAll("(?i)\\s*[\\[(][^\\])]*(?:feat\\.?|ft\\.?|with |remaster|live|radio edit|single version|album version|edit|mono|stereo|deluxe|bonus|explicit|clean|acoustic|demo|instrumental|extended|version)[^\\])]*[\\])]", " ");
+        out = out.replaceAll("(?i)\\s+-\\s+(?:\\d{4}\\s+)?(?:remaster(?:ed)?|live|radio edit|single version|album version|edit|mono|stereo|deluxe|bonus|explicit|clean|acoustic|demo|instrumental|extended|version|feat\\.?.{0,60}|ft\\.?.{0,60})$", " ");
+        out = out.replaceAll("(?i)\\s+(?:feat\\.|ft\\.)\\s+[^()\\[\\]]+$", " ");
+        return out.replaceAll("\\s+", " ").trim();
     }
 
     private static String norm(String s) {

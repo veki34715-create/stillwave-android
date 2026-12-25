@@ -301,7 +301,7 @@ final class LocalServer {
                 sendJson(out, 422, new JSONObject().put("detail", "Title is required"));
                 return;
             }
-            sendJson(out, 200, Imports.match(title, artist, req.optDouble("seconds", 0)));
+            sendJson(out, 200, Imports.match(title, artist, req.optDouble("seconds", 0), req.optBoolean("similar", false)));
             return;
         }
         if (route.equals("presence")) {

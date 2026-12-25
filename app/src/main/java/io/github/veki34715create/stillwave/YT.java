@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Pattern;
 
 final class YT {
-    private static final String BASE = "https://music.youtube.com/youtubei/v1/";
+    private static final String BASE = System.getProperty("stillwave.ytBase", "https://music.youtube.com/youtubei/v1/");
     private static final String CONTEXT = "{\"client\":{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"1.20261224.01.00\",\"hl\":\"en\"},\"user\":{}}";
     private static final String P_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
     private static final String P_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
