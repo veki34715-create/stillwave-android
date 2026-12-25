@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
             WebView.setWebContentsDebuggingEnabled(true);
         }
         web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(0x14, 0x14, 0x16));
+        web.setBackgroundColor(Color.rgb(0x0C, 0x0E, 0x12));
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -104,7 +104,7 @@ public class MainActivity extends Activity {
             }
         });
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.rgb(0x14, 0x14, 0x16));
+        root.setBackgroundColor(Color.rgb(0x0C, 0x0E, 0x12));
         root.addView(web, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(root);
