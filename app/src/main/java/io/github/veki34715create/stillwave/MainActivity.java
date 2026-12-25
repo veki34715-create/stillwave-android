@@ -148,6 +148,24 @@ public class MainActivity extends Activity {
                 if (server != null) web.loadUrl("http://127.0.0.1:" + server.port() + "/");
             });
         }
+
+        // Backup of the guest library (playlists, likes, history) in app storage, so the
+        // saved data survives even if the WebView loads from a different port.
+        @JavascriptInterface
+        public String readLibrary(String key) {
+            try {
+                return getSharedPreferences("library", MODE_PRIVATE).getString(key, null);
+            } catch (Throwable e) {
+                return null;
+            }
+        }
+
+        @JavascriptInterface
+        public void writeLibrary(String key, String value) {
+            try {
+                getSharedPreferences("library", MODE_PRIVATE).edit().putString(key, value).commit();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void registerRemoteReceiver() {

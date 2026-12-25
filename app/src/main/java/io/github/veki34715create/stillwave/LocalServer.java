@@ -32,6 +32,10 @@ final class LocalServer {
     private static final String TAG = "StillwaveServer";
     private static final int MAX_WORKERS = 32;
     private static final int REQUEST_TIMEOUT_MS = 30000;
+    // Fixed loopback ports keep the WebView origin stable between launches, so
+    // localStorage (playlists, likes, history, session) is still there on reopen.
+    private static final int PORT_FIRST = 47321;
+    private static final int PORT_LAST = 47340;
     private static final int MAX_LINE = 16384;
     private static final int MAX_HEADERS = 128;
     private static final int MAX_TARGET = 8192;
@@ -52,7 +56,22 @@ final class LocalServer {
     LocalServer(Assets assets, Audio audio) throws IOException {
         this.assets = assets;
         this.audio = audio;
-        socket = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+        InetAddress loop = InetAddress.getByName("127.0.0.1");
+        ServerSocket bound = null;
+        for (int port = PORT_FIRST; port <= PORT_LAST && bound == null; port++) {
+            ServerSocket candidate = null;
+            try {
+                candidate = new ServerSocket();
+                candidate.setReuseAddress(true);
+                candidate.bind(new java.net.InetSocketAddress(loop, port), 64);
+                bound = candidate;
+            } catch (IOException e) {
+                if (candidate != null) {
+                    try { candidate.close(); } catch (IOException ignored) {}
+                }
+            }
+        }
+        socket = bound != null ? bound : new ServerSocket(0, 64, loop);
     }
 
     int port() {
