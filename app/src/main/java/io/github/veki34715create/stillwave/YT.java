@@ -72,11 +72,35 @@ final class YT {
     }
 
     static JSONObject api(String action, JSONObject body) throws IOException {
-        try {
-            body.put("context", new JSONObject(CONTEXT));
-            return new JSONObject(Net.post(BASE + action + "?alt=json&prettyPrint=false", body.toString()));
-        } catch (JSONException e) {
-            throw new IOException("Bad response", e);
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                body.put("context", new JSONObject(CONTEXT));
+                return new JSONObject(Net.post(BASE + action + "?alt=json&prettyPrint=false", body.toString()));
+            } catch (JSONException e) {
+                throw new IOException("Bad response", e);
+            } catch (IOException e) {
+                last = e;
+                String msg = String.valueOf(e.getMessage());
+                boolean transientErr = msg.startsWith("HTTP 5") || msg.startsWith("HTTP 429") || !msg.startsWith("HTTP ");
+                if (!transientErr || attempt == 2) throw e;
+                try { Thread.sleep(300L * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw e; }
+            }
+        }
+        throw last == null ? new IOException("Request failed") : last;
+    }
+
+    private static Object memoGet(String key, long ttlMs) {
+        synchronized (MEMO) {
+            Object[] hit = MEMO.get(key);
+            if (hit != null && System.currentTimeMillis() - (Long) hit[0] < ttlMs) return hit[1];
+            return null;
+        }
+    }
+
+    private static void memoPut(String key, Object value) {
+        synchronized (MEMO) {
+            MEMO.put(key, new Object[]{System.currentTimeMillis(), value});
         }
     }
 
@@ -595,27 +619,47 @@ final class YT {
 
     @SuppressWarnings("unchecked")
     static JSONObject home() throws IOException {
-        try {
-            return (JSONObject) memo("home", 3600_000L, () -> {
-                List<Future<Object>> tasks = new ArrayList<>();
-                for (String n : NAMES) tasks.add(POOL.submit((Callable<Object>) () -> first(searchArtists(n))));
-                for (String p : PICKS) tasks.add(POOL.submit((Callable<Object>) () -> first(searchSongs(p))));
-                JSONArray artists = new JSONArray();
-                JSONArray songs = new JSONArray();
-                for (int i = 0; i < tasks.size(); i++) {
-                    try {
-                        Object v = tasks.get(i).get();
-                        if (v == null || v == JSONObject.NULL) continue;
-                        if (i < NAMES.length) artists.put(v); else songs.put(v);
-                    } catch (Exception ignored) {}
-                }
-                return new JSONObject().put("artists", artists).put("songs", songs);
-            });
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e.toString(), e);
+        Object cached = memoGet("home", 3600_000L);
+        if (cached instanceof JSONObject) return (JSONObject) cached;
+        List<Future<Object>> tasks = new ArrayList<>();
+        for (String n : NAMES) tasks.add(POOL.submit((Callable<Object>) () -> firstRetry(() -> searchArtists(n))));
+        for (String p : PICKS) tasks.add(POOL.submit((Callable<Object>) () -> firstRetry(() -> searchSongs(p))));
+        JSONArray artists = new JSONArray();
+        JSONArray songs = new JSONArray();
+        for (int i = 0; i < tasks.size(); i++) {
+            try {
+                Object v = tasks.get(i).get();
+                if (v == null || v == JSONObject.NULL) continue;
+                if (i < NAMES.length) artists.put(v); else songs.put(v);
+            } catch (Exception ignored) {}
         }
+        if (artists.length() == 0 || songs.length() == 0) {
+            throw new IOException("Home feed incomplete: " + artists.length() + " artists, " + songs.length() + " songs");
+        }
+        JSONObject out;
+        try {
+            out = new JSONObject().put("artists", artists).put("songs", songs);
+        } catch (JSONException e) {
+            throw new IOException("Bad home feed", e);
+        }
+        memoPut("home", out);
+        return out;
+    }
+
+    private static Object firstRetry(Fn fetch) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Object v = first((JSONArray) fetch.call());
+                if (v != null) return v;
+            } catch (IOException e) {
+                last = e;
+            } catch (Exception e) {
+                last = new IOException(e.getMessage() == null ? e.toString() : e.getMessage(), e);
+            }
+            try { Thread.sleep(400L * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+        }
+        throw last == null ? new IOException("No results") : last;
     }
 
     private static Object first(JSONArray a) {

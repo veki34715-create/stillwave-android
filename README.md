@@ -7,6 +7,7 @@ Stillwave is a free music player for Android. Search and play songs from YouTube
 - Search and play songs, albums and artists from YouTube Music
 - Full-length playback with automatic link refresh if a stream link expires
 - Download songs for offline listening
+- Lock-screen and notification player with cover art, progress bar, play/pause, previous/next and 15-second skip
 - Synced lyrics that follow the song
 - Import your music from Spotify and YouTube playlists
 - Radio stations and song recommendations based on what you play

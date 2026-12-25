@@ -2,7 +2,10 @@ package io.github.veki34715create.stillwave;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -11,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.WindowInsets;
+import android.widget.FrameLayout;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -99,8 +103,13 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        setContentView(web);
-        if (Build.VERSION.SDK_INT >= 35) EdgeToEdge.apply(web);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.rgb(0x14, 0x14, 0x16));
+        root.addView(web, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 35) EdgeToEdge.apply(root);
+        registerRemoteReceiver();
 
         try {
             File cache = new File(getCacheDir(), "audio");
@@ -118,8 +127,14 @@ public class MainActivity extends Activity {
 
     private final class Bridge {
         @JavascriptInterface
-        public void setPlaying(final boolean playing, final String title, final String artist) {
-            runOnUiThread(() -> updatePlayback(playing, title, artist));
+        public void setPlaying(final boolean playing, final String title, final String artist,
+                               final String artwork, final double durationMs, final double positionMs) {
+            runOnUiThread(() -> updatePlayback(playing, title, artist, artwork, durationMs, positionMs));
+        }
+
+        @JavascriptInterface
+        public void setPosition(final double positionMs, final double durationMs) {
+            runOnUiThread(() -> updatePosition(positionMs, durationMs));
         }
 
         @JavascriptInterface
@@ -130,12 +145,41 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void updatePlayback(boolean playing, String title, String artist) {
+    private void registerRemoteReceiver() {
+        IntentFilter filter = new IntentFilter(PlaybackService.ACTION_REMOTE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(remoteReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(remoteReceiver, filter);
+        }
+    }
+
+    private final BroadcastReceiver remoteReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || web == null) return;
+            String cmd = intent.getStringExtra(PlaybackService.EXTRA_CMD);
+            if (cmd == null || cmd.isEmpty()) return;
+            StringBuilder js = new StringBuilder("window.__stillwaveRemote&&window.__stillwaveRemote(")
+                    .append(org.json.JSONObject.quote(cmd));
+            if (intent.hasExtra(PlaybackService.EXTRA_ARG)) {
+                js.append(",").append(intent.getDoubleExtra(PlaybackService.EXTRA_ARG, 0));
+            }
+            js.append(")");
+            web.evaluateJavascript(js.toString(), null);
+        }
+    };
+
+    private void updatePlayback(boolean playing, String title, String artist, String artwork, double durationMs, double positionMs) {
         try {
-            if (playing) {
-                Intent intent = new Intent(this, PlaybackService.class)
-                    .putExtra(PlaybackService.EXTRA_TITLE, title == null ? "" : title)
-                    .putExtra(PlaybackService.EXTRA_ARTIST, artist == null ? "" : artist);
+            Intent intent = new Intent(this, PlaybackService.class)
+                .putExtra(PlaybackService.EXTRA_TITLE, title == null ? "" : title)
+                .putExtra(PlaybackService.EXTRA_ARTIST, artist == null ? "" : artist)
+                .putExtra(PlaybackService.EXTRA_ARTWORK, artwork == null ? "" : artwork)
+                .putExtra(PlaybackService.EXTRA_PLAYING, playing)
+                .putExtra(PlaybackService.EXTRA_DURATION, (long) Math.max(0, durationMs))
+                .putExtra(PlaybackService.EXTRA_POSITION, (long) Math.max(0, positionMs));
+            if (playing || PlaybackService.running) {
                 if (PlaybackService.running) {
                     intent.setAction(PlaybackService.ACTION_UPDATE);
                     startService(intent);
@@ -143,22 +187,34 @@ public class MainActivity extends Activity {
                     intent.setAction(PlaybackService.ACTION_START);
                     startForegroundService(intent);
                 }
-            } else if (PlaybackService.running) {
-                stopService(new Intent(this, PlaybackService.class));
             }
         } catch (Throwable e) {
             Log.w(TAG, "playback service update failed", e);
         }
     }
 
+    private void updatePosition(double positionMs, double durationMs) {
+        if (!PlaybackService.running) return;
+        try {
+            Intent intent = new Intent(this, PlaybackService.class)
+                .setAction(PlaybackService.ACTION_POSITION)
+                .putExtra(PlaybackService.EXTRA_POSITION, (long) Math.max(0, positionMs))
+                .putExtra(PlaybackService.EXTRA_DURATION, (long) Math.max(0, durationMs));
+            startService(intent);
+        } catch (Throwable e) {
+            Log.w(TAG, "playback position update failed", e);
+        }
+    }
+
     private static final class EdgeToEdge {
-        static void apply(WebView web) {
-            web.setOnApplyWindowInsetsListener((v, insets) -> {
+        static void apply(android.view.View root) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
                 android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
                 return insets;
             });
-            web.requestApplyInsets();
+            root.requestApplyInsets();
         }
     }
 
@@ -206,6 +262,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try {
+            unregisterReceiver(remoteReceiver);
+        } catch (Throwable ignored) {}
         stopService(new Intent(this, PlaybackService.class));
         if (server != null) server.stop();
         super.onDestroy();
