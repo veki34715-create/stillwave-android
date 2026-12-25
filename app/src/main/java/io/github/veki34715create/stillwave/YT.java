@@ -6,16 +6,19 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Pattern;
 
 final class YT {
@@ -24,7 +27,7 @@ final class YT {
     private static final String P_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
     private static final String P_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
     private static final String P_ALBUMS = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
-    static final ExecutorService POOL = Executors.newFixedThreadPool(8);
+    static final ExecutorService POOL = Executors.newFixedThreadPool(32);
     private static final Pattern SIZE = Pattern.compile("=w\\d+-h\\d+");
     private static final Pattern DURATION = Pattern.compile("^\\d+:\\d+$");
     private static final Pattern YEAR = Pattern.compile("^\\d{4}$");
@@ -53,21 +56,61 @@ final class YT {
         Object call() throws Exception;
     }
 
-    private static Object memo(String key, long ttlMs, Fn fn) throws IOException {
-        synchronized (MEMO) {
-            Object[] hit = MEMO.get(key);
-            if (hit != null && System.currentTimeMillis() - (Long) hit[0] < ttlMs) return hit[1];
+    private static final Map<String, Flight> FLIGHTS = new HashMap<>();
+
+    private static final class Flight {
+        final CountDownLatch done = new CountDownLatch(1);
+        Object value;
+        IOException error;
+
+        void finish(Object v, IOException e) {
+            value = v;
+            error = e;
+            done.countDown();
         }
+
+        Object await() throws IOException {
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted");
+            }
+            if (error != null) throw error;
+            return value;
+        }
+    }
+
+    private static Object memo(String key, long ttlMs, Fn fn) throws IOException {
+        Object hit = memoGet(key, ttlMs);
+        if (hit != null) return hit;
+        Flight f;
+        boolean owner = false;
+        synchronized (FLIGHTS) {
+            f = FLIGHTS.get(key);
+            if (f == null) {
+                f = new Flight();
+                FLIGHTS.put(key, f);
+                owner = true;
+            }
+        }
+        if (!owner) return f.await();
         try {
             Object value = fn.call();
-            synchronized (MEMO) {
-                MEMO.put(key, new Object[]{System.currentTimeMillis(), value});
-            }
+            memoPut(key, value);
+            f.finish(value, null);
             return value;
         } catch (IOException e) {
+            f.finish(null, e);
             throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage() == null ? e.toString() : e.getMessage(), e);
+        } catch (Throwable t) {
+            IOException io = new IOException(t.getMessage() == null ? t.toString() : t.getMessage(), t);
+            f.finish(null, io);
+            throw io;
+        } finally {
+            synchronized (FLIGHTS) {
+                FLIGHTS.remove(key);
+            }
         }
     }
 
@@ -375,13 +418,25 @@ final class YT {
         }
     }
 
+    static JSONArray searchSongsCached(String q) throws IOException {
+        return (JSONArray) memo("songs:" + q, 6 * 3600_000L, () -> searchSongs(q));
+    }
+
+    static JSONArray searchArtistsCached(String q) throws IOException {
+        return (JSONArray) memo("artists:" + q, 6 * 3600_000L, () -> searchArtists(q));
+    }
+
+    static JSONArray searchAlbumsCached(String q) throws IOException {
+        return (JSONArray) memo("albums:" + q, 6 * 3600_000L, () -> searchAlbums(q));
+    }
+
     @SuppressWarnings("unchecked")
     static JSONObject search(String q) throws IOException {
         try {
             return (JSONObject) memo("search:" + q, 6 * 3600_000L, () -> {
-                Future<JSONArray> songs = POOL.submit((Callable<JSONArray>) () -> searchSongs(q));
-                Future<JSONArray> artists = POOL.submit((Callable<JSONArray>) () -> searchArtists(q));
-                Future<JSONArray> albums = POOL.submit((Callable<JSONArray>) () -> searchAlbums(q));
+                Future<JSONArray> songs = POOL.submit((Callable<JSONArray>) () -> searchSongsCached(q));
+                Future<JSONArray> artists = POOL.submit((Callable<JSONArray>) () -> searchArtistsCached(q));
+                Future<JSONArray> albums = POOL.submit((Callable<JSONArray>) () -> searchAlbumsCached(q));
                 JSONArray s = songs.get(), ar = artists.get(), al = albums.get();
                 return new JSONObject().put("songs", s).put("artists", ar).put("albums", al);
             });
@@ -621,29 +676,108 @@ final class YT {
     static JSONObject home() throws IOException {
         Object cached = memoGet("home", 3600_000L);
         if (cached instanceof JSONObject) return (JSONObject) cached;
-        List<Future<Object>> tasks = new ArrayList<>();
-        for (String n : NAMES) tasks.add(POOL.submit((Callable<Object>) () -> firstRetry(() -> searchArtists(n))));
-        for (String p : PICKS) tasks.add(POOL.submit((Callable<Object>) () -> firstRetry(() -> searchSongs(p))));
+        Object partial = memoGet("homep", 120_000L);
+        if (partial instanceof JSONObject) return (JSONObject) partial;
+        String key = "home:flight";
+        Flight f;
+        boolean owner = false;
+        synchronized (FLIGHTS) {
+            f = FLIGHTS.get(key);
+            if (f == null) {
+                f = new Flight();
+                FLIGHTS.put(key, f);
+                owner = true;
+            }
+        }
+        if (!owner) return (JSONObject) f.await();
+        try {
+            JSONObject out = loadHome();
+            if (complete(out)) memoPut("home", out); else memoPut("homep", out);
+            f.finish(out, null);
+            return out;
+        } catch (IOException e) {
+            f.finish(null, e);
+            throw e;
+        } catch (Throwable t) {
+            IOException io = new IOException(t.getMessage() == null ? t.toString() : t.getMessage(), t);
+            f.finish(null, io);
+            throw io;
+        } finally {
+            synchronized (FLIGHTS) {
+                FLIGHTS.remove(key);
+            }
+        }
+    }
+
+    private static boolean complete(JSONObject feed) {
+        JSONArray artists = feed.optJSONArray("artists");
+        JSONArray songs = feed.optJSONArray("songs");
+        return artists != null && artists.length() == NAMES.length
+                && songs != null && songs.length() == PICKS.length;
+    }
+
+    private static JSONObject loadHome() throws IOException {
+        final int total = NAMES.length + PICKS.length;
+        final AtomicReferenceArray<Object> results = new AtomicReferenceArray<>(total);
+        final CountDownLatch done = new CountDownLatch(total);
+        for (int i = 0; i < total; i++) {
+            final int idx = i;
+            try {
+                POOL.execute(() -> {
+                    Net.fast(5000, 6000);
+                    try {
+                        Object v = idx < NAMES.length
+                                ? firstRetry(() -> searchArtists(NAMES[idx]))
+                                : firstRetry(() -> searchSongs(PICKS[idx - NAMES.length]));
+                        if (v != null && v != JSONObject.NULL) results.set(idx, v);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        Net.clearFast();
+                        done.countDown();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                done.countDown();
+            }
+        }
+        boolean finished;
+        try {
+            finished = done.await(9000L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            finished = false;
+        }
+        JSONObject out = buildHome(results);
+        if (!finished) {
+            Thread fill = new Thread(() -> {
+                try {
+                    done.await();
+                    JSONObject full = buildHome(results);
+                    if (complete(full)) memoPut("home", full);
+                } catch (Throwable ignored) {}
+            }, "stillwave-home-fill");
+            fill.setDaemon(true);
+            fill.start();
+        }
+        return out;
+    }
+
+    private static JSONObject buildHome(AtomicReferenceArray<Object> results) throws IOException {
         JSONArray artists = new JSONArray();
         JSONArray songs = new JSONArray();
-        for (int i = 0; i < tasks.size(); i++) {
-            try {
-                Object v = tasks.get(i).get();
-                if (v == null || v == JSONObject.NULL) continue;
-                if (i < NAMES.length) artists.put(v); else songs.put(v);
-            } catch (Exception ignored) {}
+        for (int i = 0; i < NAMES.length + PICKS.length; i++) {
+            Object v = results.get(i);
+            if (v == null || v == JSONObject.NULL) continue;
+            if (i < NAMES.length) artists.put(v); else songs.put(v);
         }
         if (artists.length() == 0 || songs.length() == 0) {
             throw new IOException("Home feed incomplete: " + artists.length() + " artists, " + songs.length() + " songs");
         }
-        JSONObject out;
         try {
-            out = new JSONObject().put("artists", artists).put("songs", songs);
+            return new JSONObject().put("artists", artists).put("songs", songs);
         } catch (JSONException e) {
             throw new IOException("Bad home feed", e);
         }
-        memoPut("home", out);
-        return out;
     }
 
     private static Object firstRetry(Fn fetch) throws IOException {

@@ -15,13 +15,24 @@ final class Net {
     static final int CONNECT = 15000;
     static final int READ = 20000;
 
+    private static final ThreadLocal<int[]> FAST = new ThreadLocal<>();
+
     private Net() {}
+
+    static void fast(int connectMs, int readMs) {
+        FAST.set(new int[]{connectMs, readMs});
+    }
+
+    static void clearFast() {
+        FAST.remove();
+    }
 
     static HttpURLConnection open(String method, String url, Map<String, String> headers, int readTimeout) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setInstanceFollowRedirects(true);
-        c.setConnectTimeout(CONNECT);
-        c.setReadTimeout(readTimeout);
+        int[] fast = FAST.get();
+        c.setConnectTimeout(fast == null ? CONNECT : Math.min(CONNECT, fast[0]));
+        c.setReadTimeout(fast == null ? readTimeout : Math.min(readTimeout, fast[1]));
         c.setRequestMethod(method);
         c.setRequestProperty("User-Agent", UA);
         c.setRequestProperty("Accept-Encoding", "identity");

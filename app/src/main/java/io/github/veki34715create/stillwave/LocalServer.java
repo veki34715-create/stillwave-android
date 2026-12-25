@@ -194,6 +194,10 @@ final class LocalServer {
                 sendJson(out, 200, new JSONObject().put("songs", new JSONArray()).put("artists", new JSONArray()).put("albums", new JSONArray()));
                 return;
             }
+            if ("1".equals(q.get("songs"))) {
+                sendJson(out, 200, new JSONObject().put("songs", YT.searchSongsCached(query)));
+                return;
+            }
             sendJson(out, 200, YT.search(query));
             return;
         }

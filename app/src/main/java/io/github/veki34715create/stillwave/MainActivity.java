@@ -116,6 +116,11 @@ public class MainActivity extends Activity {
             Audio audio = new Audio(cache, new YtDlpResolver());
             server = new LocalServer(this::asset, audio);
             server.start();
+            Thread warm = new Thread(() -> {
+                try { YT.home(); } catch (Throwable ignored) {}
+            }, "stillwave-home");
+            warm.setDaemon(true);
+            warm.start();
             web.loadUrl("http://127.0.0.1:" + server.port() + "/");
         } catch (Throwable e) {
             String msg = String.valueOf(e.getMessage()).replace("<", "&lt;").replace(">", "&gt;");

@@ -15,7 +15,7 @@ Stillwave is a free music player for Android. Search and play songs from YouTube
 
 ## Install
 
-1. Download the latest `stillwave.apk` from the [Releases](../../releases) page.
+1. Download the latest APK from the [Releases](../../releases) page.
 2. On your phone, open the file. If your phone asks, allow installing apps from your browser or files (Settings > Apps > Special access > Install unknown apps).
 3. Open Stillwave and start listening.
 
